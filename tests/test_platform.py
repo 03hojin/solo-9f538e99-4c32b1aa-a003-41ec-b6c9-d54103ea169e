@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.graph import GraphValidationError, build_graph, find_cycle
 from app.main import app
+from app.orchestrator import DrillManager
 from app.schemas import DrillCreate
 
 
@@ -100,6 +101,37 @@ def test_api_create_cycle_returns_400():
         detail = r.json()["detail"]
         assert detail["rejected"] is True
         assert detail["cycle"] == ["a", "b", "a"]
+
+
+def test_api_start_over_global_capacity_returns_409_and_spawns_nothing():
+    """单轮服务数超过 DRILL_MAX_PROCESSES 时 start 必须 409，且不占名额、不拉起进程。"""
+    original = app.state.manager
+    app.state.manager = DrillManager(max_total_processes=2)
+    try:
+        with TestClient(app) as client:
+            r = client.post("/api/drills", json={
+                "name": "over-cap", "parallel_limit": 2,
+                "startup_timeout_seconds": 5,
+                "services": [svc("a"), svc("b"), svc("c")],
+                "edges": [],
+            })
+            assert r.status_code == 201, r.text
+            did = r.json()["id"]
+            start = client.post(f"/api/drills/{did}/start")
+            assert start.status_code == 409, start.text
+            detail = start.json()["detail"]
+            assert detail["rejected"] is True
+            assert detail["requested"] == 3 and detail["capacity"] == 2
+            # 演练仍是 created（未启动），名额池为空
+            got = client.get(f"/api/drills/{did}").json()
+            assert got["status"] == "created"
+            assert got["slot_pool"]["used"] == 0
+            assert all(s["pid"] is None for s in got["services"])
+            # 健康检查返回名额容量信息
+            health = client.get("/api/health").json()
+            assert health["max_total_processes"] == 2
+    finally:
+        app.state.manager = original
 
 
 def test_api_create_valid_then_get_and_404():

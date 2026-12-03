@@ -2,12 +2,17 @@
 
 职责：
 1. 按配置为每个服务分配本地端口，并以“真实子进程”方式拉起 app/sample_service.py；
-2. 等待所有样例服务 /health 就绪；
+   多轮演练共享一台机器，所有轮次能同时拉起的样例子进程总数受全局名额池
+   （ProcessSlotPool，容量由环境变量 DRILL_MAX_PROCESSES 配置）约束：
+   拉起前先占名额，名额不足则 FIFO 排队等待，子进程确认退出（wait 回收）
+   后才归还名额，等待名额的时间不计入健康检查超时；
+2. 等待所有样例服务 /health 就绪（健康检查超时只统计实际开始拉起之后的时间）；
 3. 按调用图调度关停：
    - 一个服务只有在它的全部 caller 进程都“实际退出并被 wait 回收”后才进入可关停集合；
-   - asyncio.Semaphore(parallel_limit) 限制同时处于 SIGTERM→退出确认区间的进程数，
+   - asyncio.Semaphore(parallel_limit) 限制同一轮内同时处于 SIGTERM→退出确认区间的进程数，
      信号量在进程回收、状态落盘之后才释放；
    - 从发出 SIGTERM 的单调时刻起算宽限期，超时仍存活则发 SIGKILL；
+   - 关停期间某个子进程确认退出后立即归还全局名额，可立刻交给其他轮次使用；
 4. 采集样例服务回调的写入回执 / 收到的写入 / 退出原因，落盘 runs/<drill_id>/。
 """
 
@@ -31,13 +36,20 @@ import httpx
 
 from .graph import build_graph
 from .schemas import DrillCreate, ServiceSpec
+from .slot_pool import CapacityExceededError, ProcessSlotPool
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 APP_DIR = Path(__file__).resolve().parent
 RUNS_DIR = Path(os.environ.get("DRILL_RUNS_DIR", str(BASE_DIR / "runs")))
 # 样例子进程回调控制面用的地址。容器内控制面与样例同容器，走 127.0.0.1。
 ORCH_BASE_URL = os.environ.get("ORCHESTRATOR_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+# 多轮演练共享的样例子进程总数上限（整机口径，跨轮次生效），可通过环境变量配置。
+MAX_TOTAL_PROCESSES = max(1, int(os.environ.get("DRILL_MAX_PROCESSES", "8")))
 SAMPLE_SCRIPT = APP_DIR / "sample_service.py"
+
+
+class DrillCancelledError(Exception):
+    """排队/拉起阶段收到取消请求：不再发起新的拉起，转入回收流程。"""
 
 
 def now_iso() -> str:
@@ -81,6 +93,10 @@ class ServiceState:
     received_writes: list[dict] = field(default_factory=list)
     report_received: bool = False
     events: list[dict] = field(default_factory=list)
+    # 全局名额记账：slot_acquired=True 表示该服务已占用一个整机子进程名额，
+    # 只有在子进程确认退出并归还名额后才置回 False，确保名额“确认退出才释放”。
+    slot_acquired: bool = False
+    slot_released: bool = False
 
     def add_event(self, event: str, **detail: Any) -> None:
         self.events.append({"at": now_iso(), "event": event, **detail})
@@ -138,6 +154,11 @@ class Drill:
     cancel_requested: bool = False
     started_at: str | None = None
     finished_at: str | None = None
+    # 排队/拉起阶段取消用的事件：置位后名额等待立即唤醒，且不再发起新的拉起
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    queued_since: str | None = None
+    queue_wait_seconds: float | None = None
+    slots_held: int = 0
 
     def add_event(self, event: str, **detail: Any) -> None:
         self.events.append({"at": now_iso(), "event": event, **detail})
@@ -152,12 +173,16 @@ class Drill:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "cancel_requested": self.cancel_requested,
+            "queued_since": self.queued_since,
+            "queue_wait_seconds": self.queue_wait_seconds,
+            "slots_held": self.slots_held,
             "parallel_limit": self.config.parallel_limit,
             "startup_timeout_seconds": self.config.startup_timeout_seconds,
             "edges": [e.model_dump() for e in self.config.edges],
             "callers": self.callers,
             "callees": self.callees,
             "orchestrator_base_url": ORCH_BASE_URL,
+            "max_total_processes": MAX_TOTAL_PROCESSES,
             "run_dir": str(self.dir),
             "services": [s.to_dict() for s in self.services.values()],
             "events": self.events,
@@ -165,8 +190,10 @@ class Drill:
 
 
 class DrillManager:
-    def __init__(self) -> None:
+    def __init__(self, max_total_processes: int = MAX_TOTAL_PROCESSES) -> None:
         self.drills: dict[str, Drill] = {}
+        # 多轮演练共享的整机样例子进程名额池
+        self.slot_pool = ProcessSlotPool(max_total_processes)
 
     # ------------------------------------------------------------------ 创建
     def create(self, config: DrillCreate) -> Drill:
@@ -221,13 +248,25 @@ class DrillManager:
                     "started_at": d.started_at,
                     "finished_at": d.finished_at,
                     "parallel_limit": d.config.parallel_limit,
+                    "service_count": len(d.services),
+                    "slots_held": self.slot_pool.held_by(d.id),
+                    "queue_position": self.slot_pool.queue_position(d.id),
                     "services": [
-                        {"name": s.name, "status": s.status, "exit_reason": s.exit_reason}
+                        {"name": s.spec.name, "status": s.status, "exit_reason": s.exit_reason}
                         for s in d.services.values()
                     ],
                 }
             )
         return list(reversed(out))
+
+    def slot_snapshot(self) -> dict:
+        return self.slot_pool.snapshot()
+
+    def assert_can_start(self, drill: Drill) -> None:
+        """启动前准入校验：单轮服务数超过整机总数上限则拒绝启动。"""
+        requested = len(drill.services)
+        if requested > self.slot_pool.capacity:
+            raise CapacityExceededError(requested, self.slot_pool.capacity)
 
     def persist(self, drill: Drill) -> None:
         """把当前状态快照写到 runs/<id>/drill.json，便于交付核对与排障。"""
@@ -272,11 +311,14 @@ class DrillManager:
 
     # --------------------------------------------------------------- 启动流水线
     async def run_pipeline(self, drill: Drill) -> None:
-        """后台任务：拉起子进程 → 健康检查 → 调度关停。"""
+        """后台任务：申请名额 → 排队（可观察/可取消）→ 拉起子进程 → 健康检查 → 调度关停。"""
         try:
-            drill.status = "starting"
             drill.started_at = now_iso()
-            drill.add_event("pipeline_started", orchestrator_base_url=ORCH_BASE_URL)
+            drill.add_event(
+                "pipeline_started",
+                orchestrator_base_url=ORCH_BASE_URL,
+                max_total_processes=self.slot_pool.capacity,
+            )
             self.persist(drill)
 
             await self._spawn_all(drill)
@@ -286,22 +328,95 @@ class DrillManager:
             self.persist(drill)
 
             await self._run_shutdown(drill)
+        except DrillCancelledError:
+            # 排队或拉起阶段被取消：先回收已拉起/正在拉起的子进程，
+            # 确认退出并归还它们占用的全局名额之后，才把演练置为终态，
+            # 保证 GET 看到 cancelled 时名额池已完成归还。
+            drill.add_event("pipeline_cancelled_during_startup")
+            await self._reap_and_release_all(drill)
+            drill.status = "cancelled"
+            drill.error = None
+            drill.finished_at = now_iso()
+            self.persist(drill)
         except asyncio.CancelledError:
+            await self._reap_and_release_all(drill)
             drill.status = "cancelled"
             drill.finished_at = now_iso()
             self.persist(drill)
             raise
         except Exception as exc:  # 拉起/健康检查失败等
+            # 启动失败同样先回收已经拉起和正在拉起的子进程，确认退出并
+            # 归还名额之后才落 failed 终态
+            await self._reap_and_release_all(drill)
             drill.status = "failed"
             drill.error = f"{type(exc).__name__}: {exc}"
             drill.finished_at = now_iso()
             drill.add_event("pipeline_failed", error=drill.error)
-            await self._terminate_all(drill)
             self.persist(drill)
 
+    async def _acquire_slot(self, drill: Drill, st: ServiceState) -> None:
+        """申请一个全局子进程名额；名额不足时进入可观察、可取消的等待。"""
+        if drill.cancel_event.is_set():
+            raise DrillCancelledError(f"演练 {drill.id} 已取消，不再拉起服务 {st.spec.name}")
+
+        first_slot = self.slot_pool.held_by(drill.id) == 0
+        if first_slot:
+            drill.queued_since = now_iso()
+            drill.status = "queued"
+            drill.add_event(
+                "slot_wait_started",
+                capacity=self.slot_pool.capacity,
+                used=self.slot_pool.used,
+                required=len(drill.services),
+            )
+            self.persist(drill)
+
+        wait_started = asyncio.get_running_loop().time()
+        granted = await self.slot_pool.acquire(drill.id, drill.name, drill.cancel_event)
+        if not granted:
+            raise DrillCancelledError(
+                f"演练 {drill.id} 在等待全局名额期间被取消，服务 {st.spec.name} 未拉起"
+            )
+
+        waited = asyncio.get_running_loop().time() - wait_started
+        if first_slot:
+            # 首轮名额的等待时长（不含后续名额申请），用于核对“等待不计入探活超时”
+            drill.queue_wait_seconds = round(waited, 6)
+            drill.add_event(
+                "slot_wait_finished",
+                queue_wait_seconds=drill.queue_wait_seconds,
+                used=self.slot_pool.used,
+            )
+        drill.status = "starting"
+        st.slot_acquired = True
+        drill.slots_held = self.slot_pool.held_by(drill.id)
+        drill.add_event(
+            "slot_acquired",
+            service=st.spec.name,
+            slots_held=drill.slots_held,
+            capacity=self.slot_pool.capacity,
+        )
+        self.persist(drill)
+
+    async def _release_slot(self, drill: Drill, st: ServiceState) -> None:
+        """确认子进程退出后归还它占用的全局名额（每个名额只还一次）。"""
+        if not st.slot_acquired or st.slot_released:
+            return
+        st.slot_released = True
+        await self.slot_pool.release(drill.id)
+        drill.slots_held = self.slot_pool.held_by(drill.id)
+        st.add_event("slot_released", slots_held=drill.slots_held)
+        self.persist(drill)
+
     async def _spawn_all(self, drill: Drill) -> None:
-        """为每个服务启动一个真实 Python 子进程（样例 FastAPI 服务）。"""
+        """为每个服务先占全局名额、再启动一个真实 Python 子进程（样例 FastAPI 服务）。"""
         for st in drill.services.values():
+            # 排队期间和拉起期间都可能被取消：取消生效后不再发起新的拉起
+            if drill.cancel_event.is_set():
+                raise DrillCancelledError(f"演练 {drill.id} 已取消，中止拉起 {st.spec.name}")
+
+            await self._acquire_slot(drill, st)
+
             deps_env = [
                 {"name": callee, "url": f"http://127.0.0.1:{drill.services[callee].port}"}
                 for callee in drill.callees[st.spec.name]
@@ -345,21 +460,47 @@ class DrillManager:
                 st.status = "spawn_failed"
                 st.error = f"{type(exc).__name__}: {exc}"
                 st.add_event("spawn_failed", error=st.error)
+                # 名额已占但进程没起来：立即归还该名额，其余子进程由上层统一回收
+                await self._release_slot(drill, st)
                 raise
 
+            # 先把 proc 记账再检查取消：create_subprocess_exec 是 await 点，
+            # 取消事件可能在“进程已创建、await 即将返回”的窗口内置位。
+            # 若在赋值前就抛异常，会造成真实进程存在却不在 st.proc 中、
+            # 无法被回收且名额泄露。
             st.proc = proc
             st.pid = proc.pid
             st.add_event("process_spawned", pid=proc.pid)
             self.persist(drill)
 
-        # 轮询 /health，直到全部就绪或超时/提前退出
+            if drill.cancel_event.is_set():
+                raise DrillCancelledError(
+                    f"演练 {drill.id} 已取消，服务 {st.spec.name} 已拉起(pid={proc.pid})，"
+                    "停止后续拉起并转入回收"
+                )
+
+        # 健康检查超时从“全部子进程都已开始拉起”之后起算；
+        # 之前等待全局名额（queued）的时间明确不计入探活超时。
         deadline = time.monotonic() + drill.config.startup_timeout_seconds
+        drill.add_event(
+            "health_check_started",
+            startup_timeout_seconds=drill.config.startup_timeout_seconds,
+            note="名额排队时间不计入该超时",
+        )
         pending = dict(drill.services)
         async with httpx.AsyncClient(timeout=1.0) as client:
             while pending and time.monotonic() < deadline:
+                if drill.cancel_event.is_set():
+                    raise DrillCancelledError(f"演练 {drill.id} 在健康检查期间被取消")
                 for name in list(pending):
                     st = pending[name]
                     if st.proc is not None and st.proc.returncode is not None:
+                        # 取消会直接 SIGKILL 在途子进程：优先按取消处理，
+                        # 避免把“被取消杀掉”误判成子进程自身提前退出而落到 failed
+                        if drill.cancel_event.is_set():
+                            raise DrillCancelledError(
+                                f"演练 {drill.id} 已取消，服务 {name} 被回收"
+                            )
                         tail = self.read_log_tail(drill, name, 60)
                         raise RuntimeError(
                             f"服务 {name} 子进程提前退出(exit={st.proc.returncode})。"
@@ -384,7 +525,57 @@ class DrillManager:
                     f"以下服务在 {drill.config.startup_timeout_seconds}s 内未通过健康检查: {names}"
                 )
 
+    async def _reap_and_release_all(self, drill: Drill) -> None:
+        """取消或启动失败时的统一回收：SIGKILL 全部残留子进程，wait 确认退出
+        之后才归还它们占用的全局名额。已占名额但还没来得及拉起（proc 为
+        None）的服务没有真实进程，直接归还其名额并标记为未拉起。"""
+        for st in drill.services.values():
+            if st.proc is not None and st.proc.returncode is None:
+                try:
+                    st.proc.send_signal(signal.SIGKILL)
+                    st.add_event("cancel_cleanup_sigkill", pid=st.pid)
+                except ProcessLookupError:
+                    pass
+
+        for st in drill.services.values():
+            if st.proc is not None:
+                try:
+                    return_code = await asyncio.wait_for(st.proc.wait(), timeout=5)
+                except Exception:
+                    return_code = st.proc.returncode
+                if st.exit_at is None:
+                    st.exit_code = return_code
+                    st.exit_at = now_iso()
+                    if st.status not in ("exited", "spawn_failed"):
+                        st.status = "exited"
+                    if st.exit_reason is None and drill.cancel_requested:
+                        st.exit_reason = "cancelled_by_user_sigkill"
+                    st.add_event(
+                        "cleanup_process_reaped",
+                        exit_code=return_code,
+                        exit_reason=st.exit_reason,
+                    )
+            elif st.slot_acquired and not st.slot_released:
+                # 名额已占、取消在 create_subprocess_exec 之前生效：没有进程要回收，
+                # 直接归还名额并留下明确痕迹，避免名额泄露。
+                st.status = "cancelled_before_spawn"
+                st.add_event("cancelled_before_process_spawn")
+
+            # 无论进程是被本次回收、此前已自行退出，还是尚未拉起，
+            # 名额都在“确认退出（或确认未拉起）”后归还
+            await self._release_slot(drill, st)
+            try:
+                if st.log_handle is not None:
+                    st.log_handle.close()
+                    st.log_handle = None
+            except Exception:
+                pass
+
+        drill.slots_held = self.slot_pool.held_by(drill.id)
+        self.persist(drill)
+
     async def _terminate_all(self, drill: Drill) -> None:
+        """控制面退出等兜底场景：尽力 SIGKILL 并 wait 回收，随后归还全部名额。"""
         for st in drill.services.values():
             if st.proc is not None and st.proc.returncode is None:
                 try:
@@ -402,6 +593,8 @@ class DrillManager:
                     st.log_handle.close()
             except Exception:
                 pass
+        await self.slot_pool.release_all(drill.id)
+        drill.slots_held = 0
 
     # ------------------------------------------------------------- 关停调度
     async def _run_shutdown(self, drill: Drill) -> None:
@@ -497,6 +690,8 @@ class DrillManager:
                     st.exit_reason = "no_managed_process"
                     st.exit_at = now_iso()
                     exited.add(name)
+                    # 防御性记账：没有受管子进程时直接归还（若占过）全局名额
+                    await self._release_slot(drill, st)
                     return
 
                 grace = st.spec.grace_seconds
@@ -562,12 +757,18 @@ class DrillManager:
                 )
                 self.persist(drill)
                 exited.add(name)
+                # 进程已 wait 回收：立即归还全局名额，正在排队的其他轮次
+                # 会被 ProcessSlotPool 自动唤醒并推进，无需等整轮关停结束
+                await self._release_slot(drill, st)
         except asyncio.CancelledError:
             try:
                 if st.proc is not None and st.proc.returncode is None:
                     st.proc.send_signal(signal.SIGKILL)
             except Exception:
                 pass
+            # 被外部取消时也要保证名额不泄露
+            if st.proc is not None and st.proc.returncode is not None:
+                await self._release_slot(drill, st)
             raise
         finally:
             try:
@@ -618,12 +819,20 @@ class DrillManager:
             pass
 
     async def cancel(self, drill: Drill) -> Drill:
-        """请求取消：对所有仍在运行的子进程直接发 SIGKILL。
+        """请求取消。
 
-        不强制取消调度任务：SIGKILL 后各关停协程会自然回收并推进图，
-        最终状态为 cancelled（若整轮已结束则保持终态）。
+        - 排队等待全局名额时：置位 cancel_event，名额等待协程最迟在一个
+          轮询间隔（100ms）内观察到并退出，不会再发起新的拉起；
+        - 拉起/健康检查阶段：同样通过 cancel_event 中断，流水线进入
+          DrillCancelledError 回收流程；
+        - 关停阶段：对所有仍在运行的子进程直接发 SIGKILL，各关停协程自然
+          wait 回收，回收确认后归还全局名额。
+
+        取消不强制取消 asyncio 任务本身：统一走“信号/事件 → wait 回收 →
+        归还名额”的路径，保证名额只在确认退出后释放。
         """
         drill.cancel_requested = True
+        drill.cancel_event.set()
         drill.add_event("cancel_requested")
         for st in drill.services.values():
             if st.proc is not None and st.proc.returncode is None:

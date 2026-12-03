@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse
 from .graph import GraphValidationError
 from .orchestrator import DrillManager
 from .schemas import DrillCreate, ProgressEvent, ServiceReport
+from .slot_pool import CapacityExceededError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -84,12 +85,16 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="服务关停演练平台 Shutdown Drill",
-    version="1.0.0",
+    version="1.1.0",
     description=(
-        "检修前关停一组服务的本地演练：\n\n"
-        "1. `POST /api/drills` 提交调用关系、各进程宽限期与并行关停上限（成环返回 400）；\n"
-        "2. `POST /api/drills/{id}/start` 拉起真实子进程并开始编排；\n"
-        "3. `GET /api/drills/{id}` 轮询每个服务的发信号时刻、写入回执与退出原因。\n\n"
+        "检修前关停一组服务的本地演练，支持多轮演练共用一台机器：\n\n"
+        "1. `POST /api/drills` 提交调用关系、各进程宽限期与单轮并行关停上限（成环返回 400）；\n"
+        "2. `POST /api/drills/{id}/start` 申请全局子进程名额（受环境变量 "
+        "`DRILL_MAX_PROCESSES` 约束），名额不足时进入 queued 排队，名额够了自动拉起；"
+        "单轮服务数超过总数上限直接拒绝；\n"
+        "3. `GET /api/drills/{id}` 轮询每个服务的发信号时刻、写入回执、退出原因与名额占用；\n"
+        "4. `POST /api/drills/{id}/cancel` 在排队或拉起阶段也可取消，取消后不再发起新拉起，\n"
+        "   已拉起的子进程会被 SIGKILL 并在确认退出后归还名额。\n\n"
         "方向约定：边 `caller -> callee` 表示 caller 调用 callee；"
         "caller 收尾时向 callee 写最后一笔数据，callee 等所有 caller 实际退出后才被关停。"
     ),
@@ -108,12 +113,15 @@ async def dashboard() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
 
 
-@app.get("/api/health", tags=["meta"], summary="控制面健康检查")
+@app.get("/api/health", tags=["meta"], summary="控制面健康检查（含全局子进程名额容量）")
 async def health() -> dict[str, Any]:
+    manager: DrillManager = app.state.manager
     return {
         "ok": True,
         "service": "shutdown-drill-orchestrator",
         "time": datetime.now(timezone.utc).isoformat(),
+        "max_total_processes": manager.slot_pool.capacity,
+        "slot_pool": manager.slot_snapshot(),
     }
 
 
@@ -146,23 +154,35 @@ async def create_drill(config: DrillCreate) -> dict[str, Any]:
     return drill.to_dict()
 
 
-@app.get("/api/drills", tags=["drills"], summary="列出全部演练（摘要）")
+@app.get("/api/drills", tags=["drills"], summary="列出全部演练（摘要，含全局名额池快照）")
 async def list_drills() -> dict[str, Any]:
-    return {"drills": app.state.manager.list_summaries()}
+    manager: DrillManager = app.state.manager
+    return {
+        "drills": manager.list_summaries(),
+        "slot_pool": manager.slot_snapshot(),
+    }
 
 
-@app.get("/api/drills/{drill_id}", tags=["drills"], summary="查询一轮演练的完整状态与结果")
+@app.get(
+    "/api/drills/{drill_id}",
+    tags=["drills"],
+    summary="查询一轮演练的完整状态与结果（含排队位次与名额池快照）",
+)
 async def get_drill(drill_id: str) -> dict[str, Any]:
-    drill = app.state.manager.get(drill_id)
+    manager: DrillManager = app.state.manager
+    drill = manager.get(drill_id)
     if drill is None:
         raise HTTPException(status_code=404, detail=f"drill '{drill_id}' not found")
-    return drill.to_dict()
+    payload = drill.to_dict()
+    payload["queue_position"] = manager.slot_pool.queue_position(drill_id)
+    payload["slot_pool"] = manager.slot_snapshot()
+    return payload
 
 
 @app.post(
     "/api/drills/{drill_id}/start",
     tags=["drills"],
-    summary="启动演练：拉起子进程并按图调度关停",
+    summary="启动演练：申请全局名额（不足则排队）→ 拉起子进程 → 按图调度关停",
 )
 async def start_drill(drill_id: str) -> dict[str, Any]:
     manager: DrillManager = app.state.manager
@@ -172,16 +192,43 @@ async def start_drill(drill_id: str) -> dict[str, Any]:
     if drill.status != "created":
         raise HTTPException(
             status_code=409,
-            detail=f"drill '{drill_id}' 当前状态为 {drill.status}，只有 created 状态可启动",
+            detail=f"drill '{drill_id}' 当前状态为 {drill.status}，只有 created 状态可启动；"
+            "重复启动不会拉起第二组进程",
         )
+    # 单轮服务数超过整机样例子进程总数上限：拒绝启动（不创建任何子进程、不占名额）
+    try:
+        manager.assert_can_start(drill)
+    except CapacityExceededError as exc:
+        drill.add_event(
+            "start_rejected_over_capacity",
+            requested=exc.requested,
+            capacity=exc.capacity,
+        )
+        manager.persist(drill)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": str(exc),
+                "requested": exc.requested,
+                "capacity": exc.capacity,
+                "rejected": True,
+            },
+        ) from exc
+    # 先同步翻转状态，保证并发的重复启动请求被上面的状态判断挡住（不拉起第二组进程）。
+    # 用 starting 作为“流水线已派发、尚未拿到首个名额”的过渡态；真正因容量
+    # 不足而阻塞时，编排器会把状态置为 queued（并可查 queue_position）。
+    drill.status = "starting"
     drill.task = asyncio.create_task(manager.run_pipeline(drill))
-    return drill.to_dict()
+    payload = drill.to_dict()
+    payload["queue_position"] = manager.slot_pool.queue_position(drill_id)
+    payload["slot_pool"] = manager.slot_snapshot()
+    return payload
 
 
 @app.post(
     "/api/drills/{drill_id}/cancel",
     tags=["drills"],
-    summary="取消演练：对仍在运行的样例进程直接发 SIGKILL",
+    summary="取消演练：排队/拉起/关停阶段均可取消，残留样例进程 SIGKILL，确认退出后归还名额",
 )
 async def cancel_drill(drill_id: str) -> dict[str, Any]:
     manager: DrillManager = app.state.manager
@@ -189,9 +236,14 @@ async def cancel_drill(drill_id: str) -> dict[str, Any]:
     if drill is None:
         raise HTTPException(status_code=404, detail=f"drill '{drill_id}' not found")
     if drill.status in ("completed", "failed", "cancelled"):
-        return drill.to_dict()
+        payload = drill.to_dict()
+        payload["slot_pool"] = manager.slot_snapshot()
+        return payload
     await manager.cancel(drill)
-    return drill.to_dict()
+    payload = drill.to_dict()
+    payload["queue_position"] = manager.slot_pool.queue_position(drill_id)
+    payload["slot_pool"] = manager.slot_snapshot()
+    return payload
 
 
 @app.get(

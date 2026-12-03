@@ -83,8 +83,10 @@ class DrillCreate(BaseModel):
         le=64,
         default=3,
         description=(
-            "并行关停上限：同一时刻处于“已发 SIGTERM 但进程尚未确认退出”的服务数上限。"
+            "本轮内部的并行关停上限：同一时刻处于“已发 SIGTERM 但进程尚未确认退出”的服务数上限。"
             "关停名额只有在进程真正退出（wait 回收）后才释放。"
+            "注意：它只约束单轮关停阶段；所有轮次能同时拉起的样例子进程总数另受"
+            "控制面环境变量 DRILL_MAX_PROCESSES 的全局上限约束。"
         ),
         examples=[2],
     )
@@ -137,7 +139,15 @@ class DrillStatusLiteral(str):
     """状态字面量仅用于文档展示。"""
 
 
-DRILL_STATUSES = ("created", "starting", "running", "completed", "failed", "cancelled")
+DRILL_STATUSES = (
+    "created",
+    "queued",
+    "starting",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+)
 SERVICE_STATUSES = (
     "pending",
     "starting",
@@ -146,6 +156,7 @@ SERVICE_STATUSES = (
     "signaling",
     "exited",
     "spawn_failed",
+    "cancelled_before_spawn",
 )
 ExitReason = Literal[
     "clean_exit_after_final_writes",

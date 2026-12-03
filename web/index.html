@@ -43,10 +43,16 @@
   .drill-item .m { color: var(--muted); font-size: 12px; margin-top: 4px; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
   .b-created { background: #334155; color: #cbd5e1; }
-  .b-starting, .b-running, .b-queued, .b-signaling { background: rgba(56,189,248,.18); color: var(--accent); }
+  .b-starting, .b-running, .b-signaling { background: rgba(56,189,248,.18); color: var(--accent); }
+  .b-queued { background: rgba(167,139,250,.22); color: var(--purple); }
   .b-completed, .b-exited { background: rgba(52,211,153,.18); color: var(--ok); }
   .b-failed, .b-spawn_failed { background: rgba(248,113,113,.18); color: var(--bad); }
-  .b-cancelled { background: rgba(251,191,36,.18); color: var(--warn); }
+  .b-cancelled, .b-cancelled_before_spawn { background: rgba(251,191,36,.18); color: var(--warn); }
+  .slotbar { display:flex; align-items:center; gap:10px; margin:6px 0 10px; flex-wrap:wrap; }
+  .slotbar .pool { font-family: ui-monospace, Consolas, monospace; font-size:12px;
+                   background:#0b1220; border:1px solid var(--line); border-radius:8px; padding:6px 10px; }
+  .qchip { background: rgba(167,139,250,.18); border:1px solid var(--purple); color:var(--purple);
+           border-radius:999px; padding:2px 9px; font-size:11px; font-weight:600; }
   .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 12px; }
   .meta-grid .cell { background: var(--panel2); border-radius: 8px; padding: 8px 10px; }
   .meta-grid .k { color: var(--muted); font-size: 11px; }
@@ -107,7 +113,9 @@
       <div class="hint">
         方向约定：<code>caller → callee</code> 表示 caller 调用 callee。
         caller 收到 SIGTERM 后向 callee 写最后一笔数据并等回执；callee 等所有 caller 实际退出后才停。
-        宽限从 SIGTERM 发出起算，到期仍存活即 SIGKILL；关停名额在进程确认退出后释放。
+        宽限从 SIGTERM 发出起算，到期仍存活即 SIGKILL；关停名额在进程确认退出后释放。<br>
+        多轮演练共享整机子进程上限 <code>DRILL_MAX_PROCESSES</code>（见下方名额池）：单轮服务数超限会被拒绝启动；
+        名额不足时启动后进入 <code>queued</code> 排队，名额够了自动推进（排队不计入探活超时），排队/拉起期间均可取消。
       </div>
     </div>
 
@@ -181,11 +189,22 @@ async function createDrill(andStart) {
 
 async function loadList() {
   const r = await fetch("/api/drills"); const j = await r.json();
-  $("drillList").innerHTML = j.drills.map(d => `
+  const pool = j.slot_pool || {};
+  const poolHtml = `<div class="slotbar">
+      <span class="pool">整机子进程名额（DRILL_MAX_PROCESSES）：<b>${esc(pool.capacity)}</b>
+        · 已用 <b style="color:var(--accent)">${esc(pool.used)}</b>
+        · 可用 <b style="color:var(--ok)">${esc(pool.available)}</b>
+        · 排队 <b style="color:var(--purple)">${(pool.waiting||[]).length}</b>
+      </span>
+      ${(pool.waiting||[]).map(w => `<span class="qchip">排队#${esc(w.position)} ${esc(w.name)} (${esc(w.drill_id)})</span>`).join("")}
+    </div>`;
+  $("drillList").innerHTML = poolHtml + (j.drills.map(d => `
     <div class="drill-item ${d.id===selectedId?'active':''}" onclick="selectDrill('${d.id}')">
       <div class="t"><span class="n">${esc(d.name)} <span class="muted mono">${esc(d.id)}</span></span>${badge(d.status)}</div>
-      <div class="m">并行上限 ${d.parallel_limit} · 服务 ${d.services.length} · 创建 ${fmtFull(d.created_at)}</div>
-    </div>`).join("") || '<div class="empty">暂无演练</div>';
+      <div class="m">服务 ${d.services.length} · 持有名额 ${esc(d.slots_held ?? 0)}
+        ${d.queue_position ? `· <span class="qchip">排队 #${esc(d.queue_position)}</span>` : ""}
+        · 创建 ${fmtFull(d.created_at)}</div>
+    </div>`).join("") || '<div class="empty">暂无演练</div>');
 }
 
 async function selectDrill(id) {
@@ -210,8 +229,9 @@ function receiptHtml(rc) {
 function reasonClass(r) { return (r || "").startsWith("sigkill") || (r||"").startsWith("finalize_failed") || (r||"").startsWith("terminated") ? "reason-kill" : "reason-ok"; }
 
 function renderDetail(d) {
-  const active = ["created","starting","running"].includes(d.status);
+  const active = ["created","queued","starting","running"].includes(d.status);
   if (!active) { stopPoll(); } else { schedulePoll(); }
+  const pool = d.slot_pool || {};
   const edges = (d.edges||[]).map(e => `<span class="edge">${esc(e.caller)}<span class="arrow">→</span>${esc(e.callee)}</span>`).join("");
   const rows = d.services.map(s => `
     <tr>
@@ -231,9 +251,15 @@ function renderDetail(d) {
   $("detail").innerHTML = `
     <div class="meta-grid">
       <div class="cell"><div class="k">演练</div><div class="v">${esc(d.name)} <span class="muted">${esc(d.id)}</span></div></div>
-      <div class="cell"><div class="k">状态</div><div class="v">${badge(d.status)} ${d.error ? `<span style="color:var(--bad)">${esc(d.error)}</span>` : ""}</div></div>
-      <div class="cell"><div class="k">并行关停上限</div><div class="v">${esc(d.parallel_limit)}</div></div>
-      <div class="cell"><div class="k">创建 / 完成</div><div class="v">${fmtFull(d.created_at)}<br>${fmtFull(d.finished_at)}</div></div>
+      <div class="cell"><div class="k">状态</div><div class="v">${badge(d.status)} ${d.error ? `<span style="color:var(--bad)">${esc(d.error)}</span>` : ""}
+        ${d.queue_position ? `<span class="qchip">全局排队 #${esc(d.queue_position)}</span>` : ""}</div></div>
+      <div class="cell"><div class="k">单轮并行关停上限</div><div class="v">${esc(d.parallel_limit)}</div></div>
+      <div class="cell"><div class="k">整机子进程上限</div><div class="v">${esc(d.max_total_processes)}
+        · 本轮持有 ${esc(d.slots_held ?? 0)}</div></div>
+      <div class="cell"><div class="k">名额池 已用/可用</div><div class="v">${esc(pool.used)} / ${esc(pool.available)}
+        （排队 ${(pool.waiting||[]).length}）</div></div>
+      <div class="cell"><div class="k">排队等待时长 / 创建-完成</div><div class="v">${d.queue_wait_seconds != null ? esc(d.queue_wait_seconds)+" s" : "—"}
+        <br>${fmtFull(d.created_at)}<br>${fmtFull(d.finished_at)}</div></div>
     </div>
     <div class="muted">调用关系（caller → callee）</div>
     <div class="edges">${edges || '<span class="muted">无（全部为独立服务）</span>'}</div>
